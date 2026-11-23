@@ -102,15 +102,18 @@ API_AVAILABLE(macos(12.3))
     BOOL isHEVC = [sm.videoCodec.uppercaseString isEqualToString:@"HEVC"];
     BOOL isHighQuality = [sm.videoQuality.uppercaseString isEqualToString:@"HIGH"];
     
+    // Đảm bảo FPS luôn hợp lệ (> 0) tránh crash AVAssetWriterInput
+    NSInteger effectiveFPS = (fps > 0) ? fps : 30;
+    
     // Adaptive bitrate based on pixels, FPS, and codec efficiency
     double bpp = isHEVC ? (isHighQuality ? 0.08 : 0.045) : (isHighQuality ? 0.12 : 0.07);
-    NSInteger bitrate = (NSInteger)((double)width * (double)height * (double)fps * bpp);
+    NSInteger bitrate = (NSInteger)((double)width * (double)height * (double)effectiveFPS * bpp);
     bitrate = MAX(400000, MIN(bitrate, 14000000));
     
     NSMutableDictionary *compressionProps = [@{
         AVVideoAverageBitRateKey: @(bitrate),
-        AVVideoMaxKeyFrameIntervalKey: @(fps * 3), // 3-sec keyframe for lightweight static screens
-        AVVideoExpectedSourceFrameRateKey: @(fps),
+        AVVideoMaxKeyFrameIntervalKey: @(MAX(1, effectiveFPS * 3)), // 3-sec keyframe for lightweight static screens
+        AVVideoExpectedSourceFrameRateKey: @(effectiveFPS),
         AVVideoAllowFrameReorderingKey: @YES
     } mutableCopy];
     
@@ -209,8 +212,10 @@ API_AVAILABLE(macos(12.3))
     CGFloat topY = screenFrame.size.height - (effectiveRect.origin.y + effectiveRect.size.height);
     CGRect topLeftLocalRect = CGRectMake(effectiveRect.origin.x, topY, effectiveRect.size.width, effectiveRect.size.height);
     
-    // Try ScreenCaptureKit first on macOS 12.3+ if TCC permission is granted
-    if (@available(macOS 12.3, *)) {
+    // Always use robust fallback engine (screencapture CLI + hardware re-encode)
+    // on macOS 12 (macOS Monterey) because ScreenCaptureKit in Monterey 12.0-12.7 has known stream
+    // delivery bugs for ad-hoc signed/CLI non-bundled background tools, whereas macOS 13+ handles SCStream reliably.
+    if (@available(macOS 13.0, *)) {
         if ([[ScreenCaptureManager sharedManager] hasScreenCapturePermission]) {
             [self startWithScreenCaptureKitForScreen:screen sourceRect:topLeftLocalRect];
             return;
