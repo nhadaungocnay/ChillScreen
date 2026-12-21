@@ -39,6 +39,9 @@ API_AVAILABLE(macos(12.3))
     
     NSTimer *_uiTimer;
     NSDate *_startDate;
+    CMTime _firstFramePTS;
+    CMTime _lastFramePTS;
+    NSInteger _writtenFrameCount;
 }
 
 @property (nonatomic, strong, nullable) RecordingOverlayWindow *overlayWindow;
@@ -161,6 +164,9 @@ API_AVAILABLE(macos(12.3))
     _isStopping = NO;
     _sessionStarted = NO;
     _startDate = [NSDate date];
+    _firstFramePTS = kCMTimeInvalid;
+    _lastFramePTS = kCMTimeInvalid;
+    _writtenFrameCount = 0;
     
     SettingsManager *sm = [SettingsManager sharedManager];
     _currentOutputPath = [sm generateNewVideoFilePath];
@@ -330,6 +336,7 @@ API_AVAILABLE(macos(12.3))
 
 - (void)handleSCVideoSample:(CMSampleBufferRef)sampleBuffer API_AVAILABLE(macos(12.3)) {
     if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer) || _isStopping || !_isRecording) return;
+    if (!CMSampleBufferGetImageBuffer(sampleBuffer)) return;
     if (!self.assetWriter || self.assetWriter.status != AVAssetWriterStatusWriting) return;
     
     // Variable Frame Rate optimization: skip idle/incomplete frames to drastically save file size
@@ -342,18 +349,20 @@ API_AVAILABLE(macos(12.3))
         }
     }
     
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    if (!CMTIME_IS_VALID(pts)) return;
+    
     if (!_sessionStarted) {
-        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-        if (CMTIME_IS_VALID(pts)) {
-            [self.assetWriter startSessionAtSourceTime:pts];
-            _sessionStarted = YES;
-        } else {
-            return;
-        }
+        _firstFramePTS = pts;
+        [self.assetWriter startSessionAtSourceTime:pts];
+        _sessionStarted = YES;
     }
     
     if (self.videoInput.isReadyForMoreMediaData) {
-        [self.videoInput appendSampleBuffer:sampleBuffer];
+        if ([self.videoInput appendSampleBuffer:sampleBuffer]) {
+            _lastFramePTS = pts;
+            _writtenFrameCount++;
+        }
     }
 }
 
@@ -505,13 +514,20 @@ API_AVAILABLE(macos(12.3))
         return;
     }
     
-    if (!_sessionStarted) {
+    if (!_sessionStarted || _writtenFrameCount == 0) {
         [self.assetWriter cancelWriting];
         self.assetWriter = nil;
         self.videoInput = nil;
         self.audioInput = nil;
         [self finishWithOutputPath:nil error:nil];
         return;
+    }
+    
+    if (CMTIME_IS_VALID(_firstFramePTS)) {
+        NSTimeInterval elapsed = MAX(0.1, self.elapsedSeconds);
+        CMTime expectedEndPTS = CMTimeAdd(_firstFramePTS, CMTimeMakeWithSeconds(elapsed, 600));
+        CMTime endPTS = (CMTIME_IS_VALID(_lastFramePTS) && CMTimeCompare(_lastFramePTS, expectedEndPTS) > 0) ? _lastFramePTS : expectedEndPTS;
+        [self.assetWriter endSessionAtSourceTime:endPTS];
     }
     
     [self.videoInput markAsFinished];
@@ -598,8 +614,8 @@ API_AVAILABLE(macos(12.3))
     
     [reader startReading];
     [writer startWriting];
-    [writer startSessionAtSourceTime:kCMTimeZero];
     
+    __block BOOL transcodeSessionStarted = NO;
     dispatch_group_t group = dispatch_group_create();
     
     dispatch_group_enter(group);
@@ -607,6 +623,11 @@ API_AVAILABLE(macos(12.3))
         while (vIn.isReadyForMoreMediaData) {
             CMSampleBufferRef buf = [vOut copyNextSampleBuffer];
             if (buf) {
+                if (!transcodeSessionStarted) {
+                    CMTime startPTS = CMSampleBufferGetPresentationTimeStamp(buf);
+                    [writer startSessionAtSourceTime:CMTIME_IS_VALID(startPTS) ? startPTS : kCMTimeZero];
+                    transcodeSessionStarted = YES;
+                }
                 [vIn appendSampleBuffer:buf];
                 CFRelease(buf);
             } else {
@@ -636,11 +657,12 @@ API_AVAILABLE(macos(12.3))
     
     dispatch_group_notify(group, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         [writer finishWritingWithCompletionHandler:^{
-            [[NSFileManager defaultManager] removeItemAtPath:inputPath error:nil];
             if (writer.status == AVAssetWriterStatusCompleted) {
+                [[NSFileManager defaultManager] removeItemAtPath:inputPath error:nil];
                 [self finishWithOutputPath:outputPath error:nil];
             } else {
-                [self finishWithOutputPath:nil error:writer.error];
+                [[NSFileManager defaultManager] moveItemAtPath:inputPath toPath:outputPath error:nil];
+                [self finishWithOutputPath:outputPath error:nil];
             }
         }];
     });
