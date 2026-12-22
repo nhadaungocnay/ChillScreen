@@ -30,7 +30,7 @@ API_AVAILABLE(macos(12.3))
 
 @end
 
-@interface ScreenRecorderManager () <AVCaptureAudioDataOutputSampleBufferDelegate> {
+@interface ScreenRecorderManager () <AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureVideoDataOutputSampleBufferDelegate> {
     BOOL _isRecording;
     BOOL _isStopping;
     BOOL _sessionStarted;
@@ -60,7 +60,9 @@ API_AVAILABLE(macos(12.3))
 // Microphone audio capture
 @property (nonatomic, strong, nullable) AVCaptureSession *audioCaptureSession;
 
-// Fallback screencapture CLI task
+// Fallback AVCaptureSession (macOS 12)
+@property (nonatomic, strong, nullable) AVCaptureSession *fallbackCaptureSession;
+@property (nonatomic, strong, nullable) AVCaptureVideoDataOutput *fallbackVideoOutput;
 @property (nonatomic, strong, nullable) NSTask *fallbackTask;
 
 @property (nonatomic, assign) NSInteger targetWidth;
@@ -387,65 +389,104 @@ API_AVAILABLE(macos(12.3))
     }
 }
 
+#pragma mark - Engine 2: Fallback screencapture CLI + Hardware Compression
+
+- (void)startWithFallbackScreencaptureForScreen:(NSScreen *)screen topLeftLocalRect:(CGRect)localRect isFullscreen:(BOOL)isFullscreen {
+    SettingsManager *sm = [SettingsManager sharedManager];
+    CGDirectDisplayID displayID = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    if (displayID == 0) displayID = CGMainDisplayID();
+    
+    NSError *writerErr = nil;
+    NSURL *outputURL = [NSURL fileURLWithPath:self.currentOutputPath];
+    self.assetWriter = [[AVAssetWriter alloc] initWithURL:outputURL fileType:[self targetAVFileType] error:&writerErr];
+    if (writerErr || !self.assetWriter) {
+        [self finishWithOutputPath:nil error:writerErr ?: [NSError errorWithDomain:@"ChillScreen" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Không thể tạo AVAssetWriter."}]];
+        return;
+    }
+    
+    NSDictionary *videoSettings = [self videoCompressionSettingsForWidth:self.targetWidth height:self.targetHeight fps:self.targetFPS];
+    self.videoInput = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
+    self.videoInput.expectsMediaDataInRealTime = YES;
+    if ([self.assetWriter canAddInput:self.videoInput]) {
+        [self.assetWriter addInput:self.videoInput];
+    }
+    
+    [self.assetWriter startWriting];
+    
+    AVCaptureSession *session = [[AVCaptureSession alloc] init];
+    session.sessionPreset = AVCaptureSessionPresetHigh;
+    
+    AVCaptureScreenInput *screenInput = [[AVCaptureScreenInput alloc] initWithDisplayID:displayID];
+    if (!screenInput) {
+        [self finishWithOutputPath:nil error:[NSError errorWithDomain:@"ChillScreen" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Không thể khởi tạo AVCaptureScreenInput."}]];
+        return;
+    }
+    screenInput.minFrameDuration = CMTimeMake(1, (int32_t)MAX(1, self.targetFPS));
+    screenInput.capturesCursor = YES;
+    screenInput.capturesMouseClicks = sm.showMouseClicks;
+    if (!isFullscreen) {
+        CGFloat bottomLeftY = screen.frame.size.height - localRect.origin.y - localRect.size.height;
+        screenInput.cropRect = CGRectMake(localRect.origin.x,
+                                          MAX(0, bottomLeftY),
+                                          MAX(64, localRect.size.width),
+                                          MAX(64, localRect.size.height));
+    }
+    if ([session canAddInput:screenInput]) {
+        [session addInput:screenInput];
+    }
+    
+    AVCaptureVideoDataOutput *videoOutput = [[AVCaptureVideoDataOutput alloc] init];
+    videoOutput.videoSettings = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)};
+    videoOutput.alwaysDiscardsLateVideoFrames = YES;
+    [videoOutput setSampleBufferDelegate:self queue:_writerQueue];
+    if ([session canAddOutput:videoOutput]) {
+        [session addOutput:videoOutput];
+    } else {
+        [self finishWithOutputPath:nil error:[NSError errorWithDomain:@"ChillScreen" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Không thể thêm AVCaptureVideoDataOutput."}]];
+        return;
+    }
+    
+    self.fallbackCaptureSession = session;
+    self.fallbackVideoOutput = videoOutput;
+    [session startRunning];
+}
+
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
-    if (!_sessionStarted || _isStopping || !_isRecording || !self.audioInput) return;
+    if (output == self.fallbackVideoOutput) {
+        if (!_isRecording || _isStopping) return;
+        if (!CMSampleBufferDataIsReady(sampleBuffer)) return;
+        if (!self.assetWriter || self.assetWriter.status != AVAssetWriterStatusWriting) return;
+        
+        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+        if (!CMTIME_IS_VALID(pts)) return;
+        
+        if (!_sessionStarted) {
+            [self.assetWriter startSessionAtSourceTime:pts];
+            _firstFramePTS = pts;
+            _sessionStarted = YES;
+        }
+        
+        CMTime dur = CMSampleBufferGetDuration(sampleBuffer);
+        _lastFramePTS = CMTIME_IS_VALID(dur) ? CMTimeAdd(pts, dur) : pts;
+        
+        if (self.videoInput.isReadyForMoreMediaData) {
+            if ([self.videoInput appendSampleBuffer:sampleBuffer]) {
+                _writtenFrameCount++;
+            }
+        }
+        return;
+    }
+    
+    // Audio capture delegate (if any)
+    if (!_isRecording || _isStopping || !_sessionStarted || !self.audioInput) return;
+    if (!CMSampleBufferDataIsReady(sampleBuffer)) return;
     CFRetain(sampleBuffer);
     dispatch_async(_writerQueue, ^{
-        if (self.assetWriter.status == AVAssetWriterStatusWriting && self.audioInput.isReadyForMoreMediaData) {
+        if (self.assetWriter && self.assetWriter.status == AVAssetWriterStatusWriting && self.audioInput.isReadyForMoreMediaData) {
             [self.audioInput appendSampleBuffer:sampleBuffer];
         }
         CFRelease(sampleBuffer);
     });
-}
-
-#pragma mark - Engine 2: Fallback screencapture CLI + Hardware Compression
-
-- (void)startWithFallbackScreencaptureForScreen:(NSScreen *)screen topLeftLocalRect:(CGRect)localRect isFullscreen:(BOOL)isFullscreen {
-    _tempFallbackPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"chill_vid_raw_%f.mov", [NSDate timeIntervalSinceReferenceDate]]];
-    [[NSFileManager defaultManager] removeItemAtPath:_tempFallbackPath error:nil];
-    
-    NSMutableArray *args = [NSMutableArray arrayWithObjects:@"-v", @"-x", nil];
-    
-    SettingsManager *sm = [SettingsManager sharedManager];
-    if (sm.recordAudio) {
-        [args addObject:@"-g"];
-    }
-    if (sm.showMouseClicks) {
-        [args addObject:@"-k"];
-    }
-    
-    if (!isFullscreen) {
-        // Global top-left display coordinates for -R<x,y,w,h>
-        NSScreen *primary = [NSScreen screens].firstObject ?: screen;
-        CGFloat primaryH = primary.frame.size.height;
-        CGFloat globalX = screen.frame.origin.x + localRect.origin.x;
-        CGFloat globalTopY = (primaryH - NSMaxY(screen.frame)) + localRect.origin.y;
-        
-        NSString *rectArg = [NSString stringWithFormat:@"-R%d,%d,%d,%d",
-                             (int)round(globalX),
-                             (int)round(globalTopY),
-                             (int)MAX(64, round(localRect.size.width)),
-                             (int)MAX(64, round(localRect.size.height))];
-        [args addObject:rectArg];
-    } else {
-        NSUInteger idx = [[NSScreen screens] indexOfObject:screen];
-        if (idx != NSNotFound) {
-            [args addObject:[NSString stringWithFormat:@"-D%lu", (unsigned long)(idx + 1)]];
-        }
-    }
-    
-    [args addObject:_tempFallbackPath];
-    
-    _fallbackTask = [[NSTask alloc] init];
-    _fallbackTask.executableURL = [NSURL fileURLWithPath:@"/usr/sbin/screencapture"];
-    _fallbackTask.arguments = args;
-    
-    NSError *err = nil;
-    [_fallbackTask launchAndReturnError:&err];
-    if (err) {
-        NSLog(@"[ChillScreen] Fallback screencapture failed: %@", err);
-        [self finishWithOutputPath:nil error:err];
-    }
 }
 
 #pragma mark - Stop & Compress
@@ -466,7 +507,36 @@ API_AVAILABLE(macos(12.3))
         _audioCaptureSession = nil;
     }
     
-    // Case A: Fallback screencapture task
+    // Case A: Fallback AVCaptureVideoDataOutput (macOS 12)
+    if (_fallbackCaptureSession) {
+        [_fallbackCaptureSession stopRunning];
+        _fallbackCaptureSession = nil;
+        _fallbackVideoOutput = nil;
+        
+        dispatch_async(_writerQueue, ^{
+            if (self.assetWriter && self.assetWriter.status == AVAssetWriterStatusWriting) {
+                [self.videoInput markAsFinished];
+                if (self.audioInput) [self.audioInput markAsFinished];
+                if (self->_sessionStarted && CMTIME_IS_VALID(self->_lastFramePTS)) {
+                    [self.assetWriter endSessionAtSourceTime:self->_lastFramePTS];
+                }
+                [self.assetWriter finishWritingWithCompletionHandler:^{
+                    AVAssetWriterStatus status = self.assetWriter.status;
+                    NSError *err = self.assetWriter.error;
+                    NSString *outPath = (status == AVAssetWriterStatusCompleted) ? self.currentOutputPath : nil;
+                    self.assetWriter = nil;
+                    self.videoInput = nil;
+                    self.audioInput = nil;
+                    [self finishWithOutputPath:outPath error:err];
+                }];
+            } else {
+                [self finishWithOutputPath:nil error:self.assetWriter.error];
+            }
+        });
+        return;
+    }
+    
+    // Case A2: Fallback screencapture task
     if (_fallbackTask) {
         NSTask *task = _fallbackTask;
         _fallbackTask = nil;
@@ -616,6 +686,7 @@ API_AVAILABLE(macos(12.3))
     [writer startWriting];
     
     __block BOOL transcodeSessionStarted = NO;
+    __block CMTime lastVideoPTS = kCMTimeInvalid;
     dispatch_group_t group = dispatch_group_create();
     
     dispatch_group_enter(group);
@@ -623,10 +694,16 @@ API_AVAILABLE(macos(12.3))
         while (vIn.isReadyForMoreMediaData) {
             CMSampleBufferRef buf = [vOut copyNextSampleBuffer];
             if (buf) {
-                if (!transcodeSessionStarted) {
-                    CMTime startPTS = CMSampleBufferGetPresentationTimeStamp(buf);
-                    [writer startSessionAtSourceTime:CMTIME_IS_VALID(startPTS) ? startPTS : kCMTimeZero];
-                    transcodeSessionStarted = YES;
+                CMTime pts = CMSampleBufferGetPresentationTimeStamp(buf);
+                CMTime dur = CMSampleBufferGetDuration(buf);
+                @synchronized (writer) {
+                    if (!transcodeSessionStarted) {
+                        [writer startSessionAtSourceTime:CMTIME_IS_VALID(pts) ? pts : kCMTimeZero];
+                        transcodeSessionStarted = YES;
+                    }
+                }
+                if (CMTIME_IS_VALID(pts)) {
+                    lastVideoPTS = CMTIME_IS_VALID(dur) ? CMTimeAdd(pts, dur) : pts;
                 }
                 [vIn appendSampleBuffer:buf];
                 CFRelease(buf);
@@ -644,6 +721,13 @@ API_AVAILABLE(macos(12.3))
             while (aIn.isReadyForMoreMediaData) {
                 CMSampleBufferRef buf = [aOut copyNextSampleBuffer];
                 if (buf) {
+                    @synchronized (writer) {
+                        if (!transcodeSessionStarted) {
+                            CMTime pts = CMSampleBufferGetPresentationTimeStamp(buf);
+                            [writer startSessionAtSourceTime:CMTIME_IS_VALID(pts) ? pts : kCMTimeZero];
+                            transcodeSessionStarted = YES;
+                        }
+                    }
                     [aIn appendSampleBuffer:buf];
                     CFRelease(buf);
                 } else {
@@ -656,6 +740,9 @@ API_AVAILABLE(macos(12.3))
     }
     
     dispatch_group_notify(group, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        if (transcodeSessionStarted && CMTIME_IS_VALID(lastVideoPTS)) {
+            [writer endSessionAtSourceTime:lastVideoPTS];
+        }
         [writer finishWritingWithCompletionHandler:^{
             if (writer.status == AVAssetWriterStatusCompleted) {
                 [[NSFileManager defaultManager] removeItemAtPath:inputPath error:nil];

@@ -12,3 +12,6 @@ build/
 # Temporary files
 *.tmp
 *.swp
+
+# Local comparison folder
+ChillScreen_OS12/
